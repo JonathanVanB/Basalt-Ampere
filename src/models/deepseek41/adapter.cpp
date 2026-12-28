@@ -20,6 +20,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -85,9 +86,19 @@ public:
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
-        if (row.id != model::Flag::draft_experts) return false;
-        o.draft_experts = (int) value.number;
-        return true;
+        switch (row.id) {
+        case model::Flag::draft_experts:
+            o.draft_experts = (int) value.number;
+            return true;
+        case model::Flag::expert_profile_save:
+            o.expert_profile_save = value.text ? value.text : "";
+            return true;
+        case model::Flag::expert_profile_save_every:
+            o.expert_profile_save_min = value.real;
+            return true;
+        default:
+            return false;
+        }
     }
 
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
@@ -104,6 +115,10 @@ public:
         }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
+            return 2;
+        }
+        if (!std::isfinite(o.expert_profile_save_min) || o.expert_profile_save_min < 0.0) {
+            basalt::log::error("basalt deepseek41", "--expert-profile-save-every needs a finite number >= 0");
             return 2;
         }
         core::ModelFile file;

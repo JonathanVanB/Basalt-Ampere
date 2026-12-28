@@ -50,6 +50,10 @@ constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
+// Prior-rank inertia (in equivalent per-expert decode hits) when saving a learned profile: prevents a short restart
+// burst from overwriting a long-learned distribution while letting real sessions cleanly adapt all tiers.
+constexpr double kProfilePriorBonusMax = 16.0;
+
 // The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers (0-2),
 // the midpoint layers (19, 23), and the final layers (37-39) receive more main-card copies than quiet valleys (6-10, 24-29).
 constexpr float kLayerSlotWeights[40] = {
@@ -124,6 +128,7 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }
 
 DsModel::~DsModel() {
+    save_profile("quit");
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -297,6 +302,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.pool_affinity_given = tiers_.pool_affinity_given;
     // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
     s.expert_profile = tiers_.expert_profile;
+    if (tiers_.serve && !tiers_.expert_profile_save.empty()) {
+        s.track_profile_heat = true;
+        if (!tiers_.expert_profile_explicit) s.learned_profile_load = tiers_.expert_profile_save;
+    }
     if (cards() > 1) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
@@ -944,7 +953,55 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         const bool allow_owned = drafter_card_ != head_card() && can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
         d->attach_vhead_proxy(allow_owned);
     }
+    profile_saved_at_ = std::chrono::steady_clock::now();
+    profile_saved_obs_ = 0;
     return {};
+}
+
+void DsModel::maybe_save_profile() {
+    if (!tiers_.serve || tiers_.expert_profile_save.empty() || tiers_.expert_profile_save_min <= 0.0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - profile_saved_at_ < std::chrono::duration<double, std::ratio<60>>(tiers_.expert_profile_save_min)) return;
+    save_profile("periodic");
+}
+
+void DsModel::save_profile(const char* why) {
+    if (!tiers_.serve || tiers_.expert_profile_save.empty()) return;
+    const Geometry& g = pack_.geo;
+    if (g.n_layers <= 0 || g.n_expert <= 0) return;
+    uint64_t obs = 0;
+    int active_tiers = 0;
+    for (int c = 0; c < cards(); ++c) {
+        const core::ExpertTier* t = shared_tier_[(size_t) c].tier.get();
+        if (!t) continue;
+        ++active_tiers;
+        obs += t->profile_observations();
+    }
+    if (active_tiers < cards() || obs == 0 || obs == profile_saved_obs_) {
+        profile_saved_at_ = std::chrono::steady_clock::now();
+        return;
+    }
+    std::vector<double> heat((size_t) g.n_layers * (size_t) g.n_expert, 0.0);
+    const std::vector<std::pair<int32_t, int32_t>>* prior = nullptr;
+    for (int c = 0; c < cards(); ++c) {
+        const core::ExpertTier* t = shared_tier_[(size_t) c].tier.get();
+        if (!t) continue;
+        if (!prior && !t->profile_prior().empty()) prior = &t->profile_prior();
+        t->add_profile_heat(tier_lo_[(size_t) c], g.n_layers, kProfilePriorBonusMax, heat);
+    }
+    static const std::vector<std::pair<int32_t, int32_t>> kEmptyPrior;
+    static const std::vector<uint8_t> kNoResident;
+    const auto ranked = core::rank_learned_profile(g.n_layers, g.n_expert, kNoResident, heat, prior ? *prior : kEmptyPrior);
+    std::string err;
+    if (core::write_expert_profile(tiers_.expert_profile_save, g.n_layers, g.n_expert, ranked, err)) {
+        profile_saved_obs_ = obs;
+        basalt::log::info("basalt deepseek41", "expert profile saved to %s (%s, %llu lookups)",
+                          tiers_.expert_profile_save.c_str(), why, (unsigned long long) obs);
+    } else {
+        basalt::log::warn("basalt deepseek41", "expert profile was not saved to %s: %s",
+                          tiers_.expert_profile_save.c_str(), err.c_str());
+    }
+    profile_saved_at_ = std::chrono::steady_clock::now();
 }
 
 model::PeerHooks* DsModel::peer() const { return cut_ > 0 ? nullptr : shared_tier_[0].tier.get(); }

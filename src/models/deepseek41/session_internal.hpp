@@ -161,6 +161,7 @@ public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
+    void between_requests() override { m_.maybe_save_profile(); }
     size_t running_bytes() const override;
     // session_state.cpp
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;

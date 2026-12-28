@@ -21,6 +21,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <array>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <string>
@@ -207,6 +208,9 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// Periodic and exit-time learned routing profile persistence (`--expert-profile-save`).
+    void maybe_save_profile();
+    void save_profile(const char* why);
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
@@ -248,6 +252,8 @@ private:
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    uint64_t profile_saved_obs_ = 0;
     mutable VisionBlas vision_blas_;
     int64_t ctx_ = 0;
     uint64_t context_room_ = 0;

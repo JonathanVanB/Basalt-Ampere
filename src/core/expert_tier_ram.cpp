@@ -519,9 +519,32 @@ int ExpertTier::ranked(int layer, int r) const {
 // model's layers (ExpertTierSpec::profile_*, a gpu-mode split card) reads the full profile and keeps the ranking of
 // its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.
 bool ExpertTier::load_rank(std::string& err) {
+    const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
+    if (!s_.learned_profile_load.empty()) {
+        uint64_t bytes = 0;
+        if (platform::file_size(s_.learned_profile_load, bytes)) {
+            if (bytes == 0) {
+                basalt::log::warn(s_.area.c_str(), "ignoring empty learned profile %s; using default profile",
+                                  s_.learned_profile_load.c_str());
+            } else {
+                std::vector<std::pair<int32_t, int32_t>> pairs;
+                int64_t slots = 0;
+                std::string lerr;
+                if (core::read_expert_profile(core::FileRange{s_.learned_profile_load, 0, bytes}, total_layers, n_expert_,
+                                              pairs, slots, lerr) &&
+                    core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, lerr)) {
+                    basalt::log::info(s_.area.c_str(), "expert profile loaded from %s", s_.learned_profile_load.c_str());
+                    if (s_.track_profile_heat) profile_prior_pairs_ = std::move(pairs);
+                    return true;
+                }
+                rank_.clear();
+                basalt::log::warn(s_.area.c_str(), "ignoring unreadable learned profile %s (%s); using default profile",
+                                  s_.learned_profile_load.c_str(), lerr.c_str());
+            }
+        }
+    }
     const std::string& path = s_.expert_profile;
     if (path.empty()) return true;
-    const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
     uint64_t bytes = 0;
     if (!platform::file_size(path, bytes)) {
         err = "cannot read the expert profile " + path;
@@ -530,7 +553,27 @@ bool ExpertTier::load_rank(std::string& err) {
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
     if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
-    return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
+    if (!core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err)) return false;
+    if (s_.track_profile_heat) profile_prior_pairs_ = std::move(pairs);
+    return true;
+}
+
+void ExpertTier::add_profile_heat(int global_layer_lo, int total_layers, double prior_bonus_max,
+                                  std::vector<double>& out_heat) const {
+    if (n_layers_ <= 0 || n_expert_ <= 0 || global_layer_lo < 0 || global_layer_lo + n_layers_ > total_layers) return;
+    if (out_heat.size() != (size_t) total_layers * (size_t) n_expert_) return;
+    const double denom = n_expert_ > 1 ? (double) (n_expert_ - 1) : 1.0;
+    for (int l = 0; l < n_layers_; ++l) {
+        const int gl = global_layer_lo + l;
+        for (int r = 0; r < n_expert_; ++r) {
+            const int e = ranked(l, r);
+            if (e < 0 || e >= n_expert_) continue;
+            const double prior_bonus = prior_bonus_max > 0.0 ? prior_bonus_max * (1.0 - (double) r / denom) : 0.0;
+            const double obs =
+                !profile_heat_.empty() ? profile_heat_[(size_t) l * (size_t) n_expert_ + (size_t) e] : 0.0;
+            out_heat[(size_t) gl * (size_t) n_expert_ + (size_t) e] = obs + prior_bonus;
+        }
+    }
 }
 
 uint64_t ExpertTier::slot_cap(int layer, int32_t slot) const {

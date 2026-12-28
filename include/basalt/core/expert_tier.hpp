@@ -103,6 +103,10 @@ struct ExpertTierSpec {
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
+    /// Optional learned profile path loaded ahead of `expert_profile` when present and valid (falls back on error).
+    std::string learned_profile_load;
+    /// When true, count cumulative per-(layer, expert) decode lookups for `--expert-profile-save`.
+    bool track_profile_heat = false;
     /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
     /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
     /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
@@ -481,6 +485,14 @@ public:
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
+    /// Cumulative routed-expert lookups recorded when `ExpertTierSpec::track_profile_heat` is set.
+    uint64_t profile_observations() const { return profile_observations_; }
+    /// The full-model prior pairs loaded in `load_rank` (empty when no profile was loaded or tracking is off).
+    const std::vector<std::pair<int32_t, int32_t>>& profile_prior() const { return profile_prior_pairs_; }
+    /// Writes `observed_heat + prior_bonus` for this tier's layers `[global_layer_lo, global_layer_lo + n_layers_)` into
+    /// `out_heat` (sized `total_layers * n_expert_`).
+    void add_profile_heat(int global_layer_lo, int total_layers, double prior_bonus_max,
+                          std::vector<double>& out_heat) const;
 
 private:
     bool plan_ext(std::string& err);
@@ -815,6 +827,9 @@ private:
     float* zero_row_ = nullptr;
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
+    std::vector<double> profile_heat_;      ///< [layer * n_expert + e] cumulative lookup heat when track_profile_heat
+    std::vector<std::pair<int32_t, int32_t>> profile_prior_pairs_;
+    uint64_t profile_observations_ = 0;
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 

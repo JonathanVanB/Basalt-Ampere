@@ -99,6 +99,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     device_ = dev;
     n_layers_ = s_.n_layers;
     n_expert_ = s_.n_expert;
+    profile_heat_.clear();
+    profile_prior_pairs_.clear();
+    profile_observations_ = 0;
+    if (s_.track_profile_heat && n_layers_ > 0 && n_expert_ > 0)
+        profile_heat_.assign((size_t) n_layers_ * (size_t) n_expert_, 0.0);
     uint64_t one_each = 0, one_each_ram = 0, max_blob = 0;   // bytes of one slot in every layer, of one RAM place in every layer
     bool any_per_expert = false;
     uint64_t compact_ram_total = 0;
